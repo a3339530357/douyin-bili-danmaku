@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.4.3
+// @version      0.4.4
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -602,7 +602,9 @@
 
       this.boundHandlers = { onPlay, onPause, onSeek, onRateChange, onTimeUpdate };
       video.addEventListener('play', onPlay);
+      video.addEventListener('playing', onPlay);
       video.addEventListener('pause', onPause);
+      video.addEventListener('waiting', onPause);
       video.addEventListener('seeking', onSeek);
       video.addEventListener('seeked', onSeek);
       video.addEventListener('ratechange', onRateChange);
@@ -634,7 +636,9 @@
       if (this.video && this.boundHandlers) {
         const h = this.boundHandlers;
         this.video.removeEventListener('play', h.onPlay);
+        this.video.removeEventListener('playing', h.onPlay);
         this.video.removeEventListener('pause', h.onPause);
+        this.video.removeEventListener('waiting', h.onPause);
         this.video.removeEventListener('seeking', h.onSeek);
         this.video.removeEventListener('seeked', h.onSeek);
         this.video.removeEventListener('ratechange', h.onRateChange);
@@ -854,31 +858,37 @@
 
     /**
      * 检查新弹幕放在某条轨道上是否会与该轨道里已有弹幕重叠或追尾
-     * 参考 weizhenye/Danmaku 的时间轴碰撞算法
+     * 对齐抖音原生 danmu.js addBulletV2：结合在屏弹幕真实 DOM 位置 + 悬停冻轨 + 速度追尾校验
      */
     willCollide(existing, cand, ct, stageW) {
-      const GAP = 24;
-      // 1. 先检查此时此刻（ct）水平方向是否重叠
-      const exElapsed = ct - existing.startSec;
+      const GAP = 40;
       const exSpeed = (stageW + existing.width) / existing.totalDur;
-      const exLeft = stageW - exElapsed * exSpeed;
+      const mathExLeft = stageW - (ct - existing.startSec) * exSpeed;
+      // 结合真实 DOM 位置（防止单条悬停暂停或缓冲造成的时钟漂移），取更靠右的保守值
+      const exLeft = Number.isFinite(existing.actualLeft)
+        ? Math.max(mathExLeft, existing.actualLeft)
+        : mathExLeft;
       const exRight = exLeft + existing.width;
 
-      const cElapsed = ct - cand.startSec;
       const cSpeed = (stageW + cand.width) / cand.totalDur;
-      const cLeft = stageW - cElapsed * cSpeed;
+      const cLeft = stageW - (ct - cand.startSec) * cSpeed;
       const cRight = cLeft + cand.width;
 
+      // 1. 当前时刻水平方向是否重叠（含安全间距 GAP）
       if (exLeft < cRight + GAP && cLeft < exRight + GAP) {
         return true;
       }
 
-      // 2. 检查后面那条速度更快、会不会在离开屏幕前追尾前面那条
-      const front = exLeft <= cLeft ? { left: exLeft, right: exRight, speed: exSpeed, endT: existing.startSec + existing.totalDur } : { left: cLeft, right: cRight, speed: cSpeed, endT: cand.startSec + cand.totalDur };
-      const back = exLeft <= cLeft ? { left: cLeft, right: cRight, speed: cSpeed } : { left: exLeft, right: exRight, speed: exSpeed };
+      // 2. 检查后面那条速度更快、会不会在前面那条完全离开屏幕前追尾
+      const front = exLeft <= cLeft
+        ? { left: exLeft, right: exRight, speed: exSpeed }
+        : { left: cLeft, right: cRight, speed: cSpeed };
+      const back = exLeft <= cLeft
+        ? { left: cLeft, right: cRight, speed: cSpeed }
+        : { left: exLeft, right: exRight, speed: exSpeed };
 
       if (back.speed > front.speed) {
-        const frontRemainTime = front.endT - ct;
+        const frontRemainTime = Math.max(0, front.right) / front.speed;
         const backArriveLeftTime = (back.left - GAP) / back.speed;
         if (frontRemainTime > backArriveLeftTime) {
           return true;
@@ -888,14 +898,22 @@
     }
 
     allocateLane(cand, ct, stageW, maxLanes) {
-      // 清理已飞出屏幕的旧记录
+      // 清理已飞出屏幕或已卸载的旧记录
       for (let i = 0; i < maxLanes; i++) {
         if (!this.lanes[i]) this.lanes[i] = [];
-        this.lanes[i] = this.lanes[i].filter((item) => ct - item.startSec < item.totalDur);
+        this.lanes[i] = this.lanes[i].filter((item) => {
+          if (item.el && !item.el.isConnected) return false;
+          if (Number.isFinite(item.actualRight)) return item.actualRight > 0;
+          return ct - item.startSec < item.totalDur;
+        });
       }
 
       for (let i = 0; i < maxLanes; i++) {
         const lane = this.lanes[i];
+        // 对齐抖音原生 c.freeze：若该轨道有弹幕正被鼠标悬停定格，冻结该轨道防止后续弹幕撞上去
+        if (lane.some((item) => item.isHovered && (!Number.isFinite(item.actualRight) || item.actualRight > 0))) {
+          continue;
+        }
         let collided = false;
         for (let j = 0; j < lane.length; j++) {
           if (this.willCollide(lane[j], cand, ct, stageW)) {
@@ -977,9 +995,27 @@
       }
       this.stage.appendChild(frag);
 
-      // 第 2 步（一次性批量读取宽度：只触发 1 次布局计算！）
+      // 第 2 步（一次性批量读取宽度 + 各轨道在屏弹幕真实位置：只触发 1 次布局计算！）
       for (const entry of nodes) {
         entry.width = entry.el.offsetWidth || 120;
+      }
+      const stageRect = this.stage.getBoundingClientRect();
+      for (let i = 0; i < this.lanes.length; i++) {
+        const lane = this.lanes[i];
+        if (!lane || !lane.length) continue;
+        for (let j = 0; j < lane.length; j++) {
+          const ex = lane[j];
+          if (ex.el && ex.el.isConnected) {
+            const r = ex.el.getBoundingClientRect();
+            ex.actualLeft = r.left - stageRect.left;
+            ex.actualRight = r.right - stageRect.left;
+            ex.isHovered = ex.el.matches(':hover');
+          } else {
+            ex.actualLeft = null;
+            ex.actualRight = null;
+            ex.isHovered = false;
+          }
+        }
       }
 
       // 第 3 步（一次性批量算坐标 + 分配轨道 + 写入 CSS 变量启动动画）
