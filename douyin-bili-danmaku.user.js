@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.4.4
+// @version      0.4.5
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -507,6 +507,11 @@
       this.itemId = null;
       this.lanes = []; // Array<Array<{ startSec, totalDur, width, stageW, el }>>
       this.renderedIds = new Set();
+      this.handledIds = new Set(); // 已判定过的弹幕（含满轨跳过的），防止之后在屏幕中间凭空蹦出来
+      this.lastEmitTime = null;
+      this.lastSeekAt = 0;
+      this.lastRebuildTime = null;
+      this.lastRebuildAt = 0;
       this.resizeObserver = null;
       this.tickTimer = null;
       this.boundHandlers = null;
@@ -585,9 +590,22 @@
 
       const onSeek = () => {
         if (!this.video) return;
+        const ct = this.video.currentTime;
+        this.lastSeekAt = Date.now();
         if (this.itemId) slurpFromPlayerDanmaku(this.xgEl, this.itemId);
         this.syncVisibility();
-        this.rebuildAt(this.video.currentTime);
+        // seeking 与 seeked 往往在同一时间点连续触发两次，若已排好则跳过第二次重复清屏重画
+        if (
+          this.stage &&
+          this.stage.children.length > 0 &&
+          Number.isFinite(this.lastRebuildTime) &&
+          Math.abs(ct - this.lastRebuildTime) < 0.08 &&
+          Date.now() - this.lastRebuildAt < 450
+        ) {
+          this.stage.classList.toggle('is-paused', this.video.paused);
+          return;
+        }
+        this.rebuildAt(ct);
       };
 
       const onRateChange = () => {
@@ -653,6 +671,10 @@
       this.itemId = null;
       this.lanes = [];
       this.renderedIds.clear();
+      this.handledIds.clear();
+      this.lastEmitTime = null;
+      this.lastRebuildTime = null;
+      this.lastRebuildAt = 0;
       this.boundHandlers = null;
     }
 
@@ -839,21 +861,30 @@
       if (!this.video || !this.stage) return;
       if (!this.itemId) this.itemId = getAwemeIdForVideo(this.video);
       if (String(this.itemId) !== String(itemId)) return;
-      // 刚拉回来的新分段弹幕立刻按当前时间点补齐（包括暂停状态下刚拖完进度条！）
-      this.emitWindow(this.video.currentTime);
+      // 仅在暂停状态，或刚跳转到一个未缓存空白分段（舞台为空且 1.5s 内刚 seek）时才铺满当前画面；
+      // 正常播放期间拉到新分段时只允许从屏幕最右侧滑入，绝不在画面中间凭空蹦出旧弹幕
+      const allowBackfill =
+        this.video.paused ||
+        (this.stage.children.length === 0 && Date.now() - this.lastSeekAt < 1500);
+      this.emitWindow(this.video.currentTime, { backfill: allowBackfill });
     }
 
     clearStage() {
       if (this.stage) this.stage.textContent = '';
       this.lanes = [];
       this.renderedIds.clear();
+      this.handledIds.clear();
+      this.lastEmitTime = null;
     }
 
     rebuildAt(ct) {
       if (!this.stage || !this.video) return;
       this.clearStage();
+      this.lastRebuildTime = ct;
+      this.lastRebuildAt = Date.now();
+      this.lastEmitTime = ct;
       this.stage.classList.toggle('is-paused', this.video.paused);
-      this.emitWindow(ct);
+      this.emitWindow(ct, { backfill: true });
     }
 
     /**
@@ -929,16 +960,27 @@
       return -1; // 所有轨道均满，跳过以免重叠糊成一团
     }
 
-    emitWindow(ct) {
+    emitWindow(ct, options = {}) {
       if (!this.stage || !this.video || !this.itemId) return;
       if (this.stage.classList.contains('is-hidden')) return;
+
+      const backfill = Boolean(options && options.backfill);
+
+      // 兼容短视频自动循环从结尾跳回 0s（部分浏览器循环不触发 seeking）
+      if (!backfill && Number.isFinite(this.lastEmitTime) && ct < this.lastEmitTime - 1.0) {
+        this.rebuildAt(ct);
+        return;
+      }
 
       const stageW = this.stage.clientWidth;
       const stageH = this.stage.clientHeight;
       if (stageW < 100 || stageH < 60) return;
 
       const all = getSortedBullets(this.itemId);
-      if (!all.length) return;
+      if (!all.length) {
+        this.lastEmitTime = ct;
+        return;
+      }
 
       this.syncNativeStyle();
       const cfg = readDanmakuConfig();
@@ -953,17 +995,28 @@
       const topOffset = layout.topOffset;
       const maxLanes = layout.maxLanes;
 
-      // 找出所有 [ct - baseDur, ct] 窗口内尚未渲染的弹幕（B 站核心：向前倒推！）
-      const windowStart = ct - baseDur;
+      // 区分两种模式：
+      // - backfill=true（仅 seek/切换视频/缩放时）：向前倒推 [ct - baseDur, ct] 一次性铺好当前画面快照
+      // - backfill=false（正常播放期间）：只取刚刚到点的新弹幕，从屏幕最右边缘平滑滑入，绝不在画面中间凭空蹦出
+      const prevT = Number.isFinite(this.lastEmitTime) ? this.lastEmitTime : ct;
+      const streamStart = Math.max(ct - 0.8, Math.min(prevT, ct) - 0.05);
+      const windowStart = backfill ? ct - baseDur : streamStart;
+      this.lastEmitTime = ct;
+
       const pending = [];
       for (let i = 0; i < all.length; i++) {
         const item = all[i];
         if (item.time > ct) break;
         if (item.time < windowStart) continue;
-        if (this.renderedIds.has(item.id)) continue;
+        if (this.handledIds.has(item.id)) continue;
         pending.push(item);
       }
       if (!pending.length) return;
+
+      // 所有进入本轮判定的弹幕立刻标记为已处理（哪怕轨道满被跳过，也不会几秒后在画面中间突然复活）
+      for (const item of pending) {
+        this.handledIds.add(item.id);
+      }
 
       // 一次最多批量渲染 45 条，优先保留自己发的和高赞弹幕
       let batch = pending;
@@ -1021,7 +1074,10 @@
       // 第 3 步（一次性批量算坐标 + 分配轨道 + 写入 CSS 变量启动动画）
       for (const entry of nodes) {
         const { item, el, width } = entry;
-        const elapsed = ct - item.time;
+        // 正常播放模式统一从屏幕最右边缘外侧（elapsed=0, startX=stageW）平滑滑入，彻底杜绝闪现割裂感；
+        // 仅在 seek/切视频的 backfill 铺屏模式按真实已走时间定格在画面中间
+        const elapsed = backfill ? Math.max(0, ct - item.time) : 0;
+        const effectiveStartSec = backfill ? item.time : ct;
         // 精确对齐抖音原版公式：速度 = (stageW + width) / baseDur，总穿越时间固定为 baseDur
         const totalDur = baseDur;
         if (elapsed >= totalDur) {
@@ -1029,7 +1085,7 @@
           continue;
         }
 
-        const cand = { startSec: item.time, totalDur, width, stageW, el };
+        const cand = { startSec: effectiveStartSec, totalDur, width, stageW, el };
         const laneIdx = this.allocateLane(cand, ct, stageW, maxLanes);
         if (laneIdx === -1) {
           el.remove();
