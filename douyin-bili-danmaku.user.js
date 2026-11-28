@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.4.0
+// @version      0.4.1
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -29,7 +29,9 @@
       /* 视觉隐藏抖音原生弹幕层，同时保留其 DOM 让抖音自带的分段拉取逻辑照常工作 */
       .xgplayer .danmu,
       .xgplayer ~ .danmu,
-      .xgplayer xg-danmu {
+      .xgplayer xg-danmu,
+      .douyin-player .danmu,
+      .douyin-player ~ .danmu {
         visibility: hidden !important;
         opacity: 0 !important;
         pointer-events: none !important;
@@ -385,19 +387,26 @@
     return true;
   }
 
-  function findPlayerInstance(xgEl) {
-    const host = xgEl && xgEl.parentElement;
-    if (!host) return null;
-    const fk = Object.keys(host).find((k) => k.startsWith('__reactFiber'));
-    if (!fk) return null;
-    let f = host[fk];
-    for (let i = 0; f && i < 12; i++, f = f.return) {
-      let st = f.memoizedState;
-      for (let h = 0; st && h < 20; h++, st = st.next) {
-        const val = st.memoizedState;
-        const cand = val && typeof val === 'object' && 'current' in val ? val.current : val;
-        if (cand && typeof cand === 'object' && 'plugins' in cand && 'config' in cand) {
-          return cand;
+  function getPlayerEl(video) {
+    return (video && video.closest('.xgplayer, .douyin-player')) || null;
+  }
+
+  function findPlayerInstance(playerEl) {
+    if (!playerEl) return null;
+    // .douyin-player 的播放器实例挂在自身 fiber 上；.xgplayer 的挂在 parentElement 的 fiber 上
+    const hosts = [playerEl, playerEl.parentElement].filter(Boolean);
+    for (const host of hosts) {
+      const fk = Object.keys(host).find((k) => k.startsWith('__reactFiber'));
+      if (!fk) continue;
+      let f = host[fk];
+      for (let i = 0; f && i < 16; i++, f = f.return) {
+        let st = f.memoizedState;
+        for (let h = 0; st && h < 30; h++, st = st.next) {
+          const val = st.memoizedState;
+          const cand = val && typeof val === 'object' && 'current' in val ? val.current : val;
+          if (cand && typeof cand === 'object' && 'plugins' in cand && 'config' in cand) {
+            return cand;
+          }
         }
       }
     }
@@ -467,7 +476,7 @@
       if (m) return m[1];
     }
     // 2. React player config
-    const xg = video.closest('.xgplayer');
+    const xg = getPlayerEl(video);
     const player = findPlayerInstance(xg);
     const cfgId = player?.config?.awemeInfo?.awemeId || player?.config?.awemeInfo?.aweme_id || player?.config?.vid;
     if (cfgId && /^\d{15,22}$/.test(String(cfgId))) return String(cfgId);
@@ -503,8 +512,11 @@
 
     attach(video) {
       if (!video) return;
-      const xgEl = video.closest('.xgplayer');
-      const mountParent = (xgEl && xgEl.parentElement) || video.parentElement;
+      const xgEl = getPlayerEl(video);
+      const isDouyinPlayer = Boolean(xgEl && xgEl.classList.contains('douyin-player'));
+      const mountParent = isDouyinPlayer
+        ? xgEl
+        : (xgEl && xgEl.parentElement) || video.parentElement;
       if (!mountParent) return;
 
       // xgplayer 开启 reuse:true 时会复用同一个 <video> 搬进新容器，必须检查 stage 是否仍挂载在当前容器里！
@@ -665,11 +677,23 @@
     }
 
     findNativeDanmuEl() {
-      return (
-        (this.stage && this.stage.parentElement && this.stage.parentElement.querySelector('.danmu')) ||
-        (this.xgEl && this.xgEl.querySelector('.danmu')) ||
-        null
-      );
+      const roots = [this.stage && this.stage.parentElement, this.xgEl].filter(Boolean);
+      let fallback = null;
+      for (const root of roots) {
+        const list = root.querySelectorAll('.danmu');
+        for (const el of list) {
+          if (!fallback) fallback = el;
+          const styleAttr = el.getAttribute('style') || '';
+          const reactPropsKey = Object.keys(el).find((k) => k.startsWith('__reactProps'));
+          const hasOnClick = Boolean(
+            reactPropsKey && el[reactPropsKey] && typeof el[reactPropsKey].onClick === 'function'
+          );
+          if (hasOnClick || styleAttr.includes('--primary-')) {
+            return el;
+          }
+        }
+      }
+      return fallback;
     }
 
     handleStageClick(e) {
@@ -729,9 +753,7 @@
     // 把抖音原生 .danmu 上的所有 CSS 变量、字体和透明度同步到我们的舞台，实现 100% 原版视觉
     syncNativeStyle() {
       if (!this.stage) return;
-      const nativeDm =
-        (this.stage.parentElement && this.stage.parentElement.querySelector('.danmu')) ||
-        (this.xgEl && this.xgEl.querySelector('.danmu'));
+      const nativeDm = this.findNativeDanmuEl();
       if (!nativeDm) return;
 
       const styleAttr = nativeDm.getAttribute('style') || '';
@@ -998,32 +1020,85 @@
   const engine = new BiliDanmakuEngine();
   window.__DY_BILI_DM__ = { engine, store: danmakuStore };
 
-  // ==================== 5. 自动追踪当前可见视频（兼容刷推荐流 & 弹窗详情页） ====================
+  // ==================== 5. 自动追踪当前可见视频（兼容刷推荐流 / 搜索页 / 弹窗详情页） ====================
+  function isOpaqueColor(bg) {
+    if (!bg || bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') return false;
+    const m = bg.match(/rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([\d.]+))?\s*\)/);
+    if (!m) return false;
+    const alpha = m[1] === undefined ? 1 : parseFloat(m[1]);
+    return alpha >= 0.3;
+  }
+
+  function getVideoVisibleBox(v) {
+    // 优先测量播放器容器（而非 <video> 本身），防止搜索页卡片 video 被 CSS transform 放大超出 overflow:hidden 产生虚高面积
+    const playerBox = v.closest('.xgplayer, .douyin-player, .basePlayerContainer') || v.parentElement || v;
+    const vr = v.getBoundingClientRect();
+    if (vr.width < 100 || vr.height < 100) return null;
+    const pr = playerBox.getBoundingClientRect();
+    const rect = pr.width >= 100 && pr.height >= 100 ? pr : vr;
+    return { playerBox, rect };
+  }
+
+  function isVideoOccluded(v, playerBox, rect) {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const x1 = Math.max(rect.left, 0);
+    const x2 = Math.min(rect.right, vw);
+    const y1 = Math.max(rect.top, 0);
+    const y2 = Math.min(rect.bottom, vh);
+    if (x2 <= x1 || y2 <= y1) return true;
+
+    const cx = Math.min(Math.max(Math.round((x1 + x2) / 2), 0), vw - 1);
+    const cy = Math.min(Math.max(Math.round((y1 + y2) / 2), 0), vh - 1);
+    const stack = document.elementsFromPoint(cx, cy);
+    const hitIdx = stack.findIndex((el) => el === v || el === playerBox);
+    if (hitIdx === -1) return true;
+
+    // 同一视频卡片/播放器自身内部的控制栏、播放图标、标题层不算遮挡
+    const cardRoot =
+      v.closest('#sliderVideo, .sliderVideo, .playerContainer, .basePlayerContainer, .xgplayer, .douyin-player') ||
+      playerBox;
+
+    for (let i = 0; i < hitIdx; i++) {
+      const el = stack[i];
+      if (cardRoot.contains(el) || el.contains(cardRoot)) continue;
+      // 被另一条视频、其它播放器、全屏弹窗容器或不透明遮罩层盖住 → 判定为被遮挡的后台视频
+      if (
+        el.tagName === 'VIDEO' ||
+        (el.matches &&
+          el.matches(
+            '.xgplayer, .douyin-player, .basePlayerContainer, .modal-video-container, [data-e2e*="modal"], #slidelist'
+          )) ||
+        isOpaqueColor(getComputedStyle(el).backgroundColor)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function getActiveVideo() {
     const videos = Array.from(document.querySelectorAll('video'));
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     let best = null;
-    let bestScore = 0;
+    let bestScore = -1;
 
     for (const v of videos) {
       if (v.readyState === 0 && !v.currentSrc && !v.src) continue;
-      const r = v.getBoundingClientRect();
-      if (r.width < 100 || r.height < 100) continue;
+      const box = getVideoVisibleBox(v);
+      if (!box) continue;
+      const { playerBox, rect } = box;
 
-      const xOverlap = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
-      const yOverlap = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+      const xOverlap = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const yOverlap = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
       const area = xOverlap * yOverlap;
       if (area <= 0) continue;
 
-      const cx = Math.min(Math.max(Math.round((Math.max(r.left, 0) + Math.min(r.right, vw)) / 2), 0), vw - 1);
-      const cy = Math.min(Math.max(Math.round((Math.max(r.top, 0) + Math.min(r.bottom, vh)) / 2), 0), vh - 1);
-      const stack = document.elementsFromPoint(cx, cy);
-      const xg = v.closest('.xgplayer');
-      const isVisibleOnTop = stack.some((el) => el === v || (xg && el === xg));
-      if (!isVisibleOnTop) continue;
+      if (isVideoOccluded(v, playerBox, rect)) continue;
 
-      const score = area + (v.paused ? 0 : 1);
+      const inModal = Boolean(v.closest('.modal-video-container, [data-e2e="modal-video-container"]'));
+      const score = (inModal ? 1e9 : 0) + area + (v.paused ? 0 : 1);
       if (score >= bestScore) {
         bestScore = score;
         best = v;
