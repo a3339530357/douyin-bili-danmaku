@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.3.1
+// @version      0.3.2
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -318,16 +318,23 @@
     return { baseDuration, dmPlayRate };
   }
 
-  function isDanmakuEnabled(xgEl) {
-    // 抖音关闭弹幕时，danmakuInputContainer 会消失或 danmaku.main._status === 'closed'
+  function isDanmakuEnabled(xgEl, video) {
+    // 1. 优先看抖音控制栏的弹幕输入框：用户关闭弹幕开关时输入框会被隐藏/卸载
     if (xgEl) {
       const inputBox = xgEl.querySelector('.danmakuInputContainer');
       if (inputBox) {
         const cs = getComputedStyle(inputBox);
         if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        // 输入框可见说明弹幕开关处于打开状态（即使暂停拖进度条导致原生 dm._status==='closed' 也不能隐藏）
+        return true;
       }
-      const dm = findPlayerDanmaku(xgEl);
-      if (dm && dm.main && dm.main._status === 'closed') return false;
+      const player = findPlayerInstance(xgEl);
+      // 暂停拖进度条时抖音会设 player.needStart = true 并 stop()，此时弹幕开关仍是开的
+      if (player && player.needStart) return true;
+      const dm = player && (player.danmaku || player.danmu);
+      if (dm && dm.main && dm.main._status === 'closed' && !(video && video.paused)) {
+        return false;
+      }
     }
     return true;
   }
@@ -512,6 +519,7 @@
       const onSeek = () => {
         if (!this.video) return;
         if (this.itemId) slurpFromPlayerDanmaku(this.xgEl, this.itemId);
+        this.syncVisibility();
         this.rebuildAt(this.video.currentTime);
       };
 
@@ -598,7 +606,7 @@
 
     syncVisibility() {
       if (!this.stage) return;
-      const enabled = isDanmakuEnabled(this.xgEl);
+      const enabled = isDanmakuEnabled(this.xgEl, this.video);
       this.stage.classList.toggle('is-hidden', !enabled);
       this.syncNativeStyle();
     }
