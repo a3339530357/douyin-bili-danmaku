@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.3.2
+// @version      0.3.3
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -290,8 +290,9 @@
     } catch {}
 
     const opacity = Math.max(0.15, Math.min(1, Number(cfg.opacity ?? 80) / 100));
-    const areaMap = { 0: 0.25, 1: 0.25, 2: 0.5, 3: 0.75, 4: 1.0 };
-    const areaRatio = areaMap[cfg.area] ?? 0.75;
+    // 抖音 danmakuConfig.area 实测枚举：0=全屏(1.0), 1=3/4屏(0.75), 2=半屏(0.5), 3=1/4屏(0.25)
+    const areaMap = { 0: 1.0, 1: 0.75, 2: 0.5, 3: 0.25 };
+    const areaRatio = areaMap[cfg.area] ?? 0.25;
     const fontMap = { 0: 20, 1: 25, 2: 30 };
     const fontSize = fontMap[cfg.fontSize] ?? 25;
     // 兜底速度（px/s）：按实测 2560px / 14.4s ≈ 178 px/s 校准
@@ -299,6 +300,33 @@
     const fallbackPxPerSec = pxPerSecMap[cfg.speed] ?? 178;
 
     return { opacity, areaRatio, fontSize, fallbackPxPerSec };
+  }
+
+  // 直接读取抖音原版弹幕引擎当前的真实区域、行高、轨道数与字号
+  function getNativeDanmakuLayout(xgEl, stageH, cfg, fallbackFontSize) {
+    const dm = findPlayerDanmaku(xgEl);
+    const areaCfg = dm && dm.config && dm.config.area;
+    const ch = dm && dm.main && dm.main.channel;
+
+    const areaStart = Number.isFinite(areaCfg?.start) ? Math.max(0, Math.min(0.9, areaCfg.start)) : 0;
+    const areaEnd = Number.isFinite(areaCfg?.end) ? Math.max(areaStart + 0.1, Math.min(1, areaCfg.end)) : cfg.areaRatio;
+
+    const nativeFs = dm && parseFloat(dm.fontSizeItem || dm.fontSize);
+    const fontSize = Number.isFinite(nativeFs) && nativeFs > 10 ? nativeFs : fallbackFontSize;
+
+    const nativeChannelSize = Number(ch?.channelHeight || dm?.config?.channelSize);
+    const laneHeight = Number.isFinite(nativeChannelSize) && nativeChannelSize >= 20
+      ? nativeChannelSize
+      : Math.round(fontSize * 1.35);
+
+    const topOffset = Math.round(stageH * areaStart) + 8;
+    const usableH = Math.max(laneHeight, Math.floor(stageH * (areaEnd - areaStart)));
+    const nativeCount = Number(ch?.channelCount);
+    const maxLanes = Number.isFinite(nativeCount) && nativeCount >= 1
+      ? nativeCount
+      : Math.max(1, Math.floor(usableH / laneHeight));
+
+    return { fontSize, laneHeight, topOffset, maxLanes, areaStart, areaEnd };
   }
 
   // 直接读取抖音原版弹幕引擎当前的真实 duration（毫秒）与 playRate
@@ -783,13 +811,15 @@
       this.syncNativeStyle();
       const cfg = readDanmakuConfig();
       const nativePrimaryFs = parseFloat(this.stage.style.getPropertyValue('--primary-font-size'));
-      const activeFontSize = Number.isFinite(nativePrimaryFs) && nativePrimaryFs > 10 ? nativePrimaryFs : cfg.fontSize;
+      const fallbackFontSize = Number.isFinite(nativePrimaryFs) && nativePrimaryFs > 10 ? nativePrimaryFs : cfg.fontSize;
+      const layout = getNativeDanmakuLayout(this.xgEl, stageH, cfg, fallbackFontSize);
+      const activeFontSize = layout.fontSize;
       const { baseDuration, dmPlayRate } = getNativeDanmakuTiming(this.xgEl, stageW, cfg.fallbackPxPerSec);
       const baseDur = baseDuration / dmPlayRate;
       const pbr = Math.max(0.25, this.video.playbackRate || 1);
-      const laneHeight = Math.round(activeFontSize * 1.45);
-      const usableH = Math.max(laneHeight * 2, stageH * cfg.areaRatio);
-      const maxLanes = Math.max(2, Math.floor(usableH / laneHeight));
+      const laneHeight = layout.laneHeight;
+      const topOffset = layout.topOffset;
+      const maxLanes = layout.maxLanes;
 
       // 找出所有 [ct - baseDur, ct] 窗口内尚未渲染的弹幕（B 站核心：向前倒推！）
       const windowStart = ct - baseDur;
@@ -861,7 +891,7 @@
         const remainDist = startX + width;
         const remainDur = Math.max(0.05, (totalDur - elapsed) / pbr);
 
-        el.style.top = `${8 + laneIdx * laneHeight}px`;
+        el.style.top = `${topOffset + laneIdx * laneHeight}px`;
         el.style.setProperty('--x', `${startX.toFixed(1)}px`);
         el.style.setProperty('--tx', `${(-remainDist).toFixed(1)}px`);
         el.style.setProperty('--dur', `${remainDur.toFixed(3)}s`);
