@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.3.3
+// @version      0.3.4
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -150,7 +150,7 @@
 
       const diggCount = Number(raw.digg_count ?? raw.diggCount ?? 0) || 0;
       const score = Number(raw.score ?? 0) || 0;
-      const showDigg = raw.show_digg ?? raw.showDigg ?? (diggCount > 0);
+      const showDigg = Boolean(raw.show_digg ?? raw.showDigg ?? false);
 
       const prev = bucket.byId.get(id);
       if (!prev) {
@@ -681,7 +681,7 @@
             _: {
               offsetTime: item.offsetMs ?? Math.round(item.time * 1000),
               diggCount: item.diggCount || 0,
-              showDigg: Boolean(item.showDigg || item.diggCount > 0),
+              showDigg: Boolean(item.showDigg),
               isAnchor: Boolean(item.isAnchor),
               isLike: Boolean(item.isLike),
             },
@@ -708,7 +708,7 @@
       textSpan.textContent = item.text;
       wrap.appendChild(textSpan);
 
-      if (item.diggCount > 0) {
+      if (item.showDigg && item.diggCount > 0) {
         const likeSpan = document.createElement('span');
         likeSpan.className = 'dy-bili-dm-like';
         likeSpan.innerHTML = `<svg viewBox="0 0 24 24"><use href="#svg-high-digg-like"></use></svg><span>${formatDiggCount(item.diggCount)}</span>`;
