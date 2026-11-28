@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.4.1
+// @version      0.4.2
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -1107,6 +1107,23 @@
     return best;
   }
 
+  function pauseOccludedBackgroundVideos(activeVideo) {
+    if (!activeVideo) return;
+    const inModal = Boolean(activeVideo.closest('.modal-video-container, [data-e2e="modal-video-container"]'));
+    if (!inModal) return;
+
+    const videos = document.querySelectorAll('video');
+    for (const other of videos) {
+      if (other === activeVideo || other.paused) continue;
+      const box = getVideoVisibleBox(other);
+      if (!box || isVideoOccluded(other, box.playerBox, box.rect)) {
+        try {
+          other.pause();
+        } catch {}
+      }
+    }
+  }
+
   let lastDanmakuCfgRaw = null;
   try {
     lastDanmakuCfgRaw = localStorage.getItem('danmakuConfig');
@@ -1115,6 +1132,7 @@
   function syncActiveVideo() {
     const v = getActiveVideo();
     if (v) {
+      pauseOccludedBackgroundVideos(v);
       engine.attach(v);
       try {
         const curRaw = localStorage.getItem('danmakuConfig');
@@ -1160,6 +1178,7 @@
 
         if (e.repeat) return;
         handledSpaceDown = true;
+        pauseOccludedBackgroundVideos(v);
 
         if (v.paused) {
           v.play().catch(() => {});
