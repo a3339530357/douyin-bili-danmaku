@@ -2,8 +2,8 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.3.4
-// @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
+// @version      0.4.0
+// @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
 // @license      MIT
@@ -73,12 +73,30 @@
         white-space: nowrap;
         display: inline-flex;
         align-items: center;
+        pointer-events: auto;
+        cursor: pointer;
         font-family: "PingFang SC", "PingFangSC-Regular", "Microsoft YaHei", sans-serif;
         font-weight: 400;
         color: #ffffff;
         text-shadow: var(--primary-text-shadow, 1px 0 1px #000000, 0 1px 1px #000000, 0 -1px 1px #000000, -1px 0 1px #000000);
         will-change: transform;
         animation: dy-bili-roll var(--dur, 8s) linear forwards;
+      }
+
+      /* 鼠标划到单条弹幕上：仅该条瞬间暂停（0重排）并浮出原版半透明底 */
+      .dy-bili-dm-item:hover {
+        animation-play-state: paused !important;
+        z-index: 20;
+      }
+
+      .dy-bili-dm-item:hover [data-danmu-id] {
+        background: var(--primary-hover-color, rgba(0, 0, 0, 0.7));
+        border-radius: 999px;
+      }
+
+      /* 暂不开放举报按钮，仅保留原版最右侧点赞按钮 */
+      .dy-bili-dm-stage .reportIcon {
+        display: none !important;
       }
 
       .dy-bili-dm-fallback {
@@ -163,7 +181,7 @@
           diggCount,
           showDigg: Boolean(showDigg),
           isAnchor: Boolean(raw.isAnchor),
-          isLike: Boolean(raw.isLike),
+          isLike: Boolean(raw.isLike || raw.digg_type === 1 || raw.diggType === 1),
           score,
           isSelf: Boolean(raw._isSelf),
         });
@@ -524,6 +542,13 @@
       const stage = document.createElement('div');
       stage.className = 'dy-bili-dm-stage';
       if (video.paused) stage.classList.add('is-paused');
+      // 事件委托：点击弹幕文字或右侧点赞按钮时，直接调用抖音原版点赞逻辑并同步本地缓存
+      stage.addEventListener('click', (e) => this.handleStageClick(e));
+      stage.addEventListener('dblclick', (e) => {
+        if (e.target && e.target.closest && e.target.closest('[data-danmu-id]')) {
+          e.stopPropagation();
+        }
+      });
       mountParent.appendChild(stage);
       this.stage = stage;
 
@@ -637,6 +662,68 @@
       const enabled = isDanmakuEnabled(this.xgEl, this.video);
       this.stage.classList.toggle('is-hidden', !enabled);
       this.syncNativeStyle();
+    }
+
+    findNativeDanmuEl() {
+      return (
+        (this.stage && this.stage.parentElement && this.stage.parentElement.querySelector('.danmu')) ||
+        (this.xgEl && this.xgEl.querySelector('.danmu')) ||
+        null
+      );
+    }
+
+    handleStageClick(e) {
+      const target = e.target;
+      if (!target || !target.closest) return;
+      const bulletBox = target.closest('[data-danmu-id]');
+      if (!bulletBox) return;
+
+      // 阻止冒泡到视频画面（防止点弹幕赞时误触发视频暂停/播放）
+      e.stopPropagation();
+      e.preventDefault();
+
+      // 仅响应点赞按钮或弹幕正文点击（与抖音原版一致；举报按钮已隐藏）
+      const hitLike = Boolean(target.closest('.likeIcon') || target.closest('.danMuText'));
+      if (!hitLike) return;
+
+      const danmuId = bulletBox.getAttribute('data-danmu-id');
+      const prevIsLike = bulletBox.getAttribute('data-is-like') === 'true';
+
+      // 调用抖音原生 .danmu 容器的 React onClick，走原版带签名的 /aweme/v1/web/danmaku/digg/ 接口
+      const nativeDm = this.findNativeDanmuEl();
+      const reactPropsKey = nativeDm && Object.keys(nativeDm).find((k) => k.startsWith('__reactProps'));
+      const nativeOnClick = reactPropsKey && nativeDm[reactPropsKey] && nativeDm[reactPropsKey].onClick;
+      if (typeof nativeOnClick !== 'function') return;
+
+      try {
+        nativeOnClick({ currentTarget: this.stage, target });
+      } catch {
+        return;
+      }
+
+      // 原版 onClick 会同步更新 data-is-like 和 data-digg-count（有 500ms 节流，若未变化则说明节流中或未登录弹窗）
+      const nextIsLike = bulletBox.getAttribute('data-is-like') === 'true';
+      if (nextIsLike === prevIsLike) return;
+
+      const nextDigg = Math.max(0, parseInt(bulletBox.getAttribute('data-digg-count') || '0', 10) || 0);
+      const formatted = nextDigg > 0 ? formatDiggCount(nextDigg) : '';
+
+      // 同步刷新弹幕内点赞数字文本（悬停栏 + 常驻高赞角标）
+      const likeCountSpan = bulletBox.querySelector('.likeIcon span');
+      if (likeCountSpan) likeCountSpan.textContent = formatted || '点赞';
+      const badgeCountSpan = bulletBox.querySelector('.p6MyT64a span');
+      if (badgeCountSpan) badgeCountSpan.textContent = formatted;
+
+      // 同步回写本地缓存池，快进快退后仍保留已赞状态与最新赞数
+      if (this.itemId && danmuId) {
+        const bucket = danmakuStore.get(String(this.itemId));
+        const cached = bucket && bucket.byId.get(String(danmuId));
+        if (cached) {
+          cached.isLike = nextIsLike;
+          cached.diggCount = nextDigg;
+          if (nextIsLike) cached.showDigg = true;
+        }
+      }
     }
 
     // 把抖音原生 .danmu 上的所有 CSS 变量、字体和透明度同步到我们的舞台，实现 100% 原版视觉
