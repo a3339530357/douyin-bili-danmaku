@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.4.8
+// @version      0.5.0
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -420,6 +420,50 @@
     return (player && (player.danmaku || player.danmu)) || null;
   }
 
+  // 精准静音抖音原生弹幕渲染循环（拔掉建隐形 DOM 的画笔与 250ms 定时器，使原生层保持 0 节点/0 冗余开销），
+  // 同时完整保留原生分段拉取（main.data）、bulletCreateEl 样式钩子、配置同步与点赞 onClick 通道
+  function muteNativeDanmakuRenderer(playerEl) {
+    const dm = findPlayerDanmaku(playerEl);
+    const main = dm && dm.main;
+    if (!main) return;
+
+    if (!main.__dyBiliMuted) {
+      main.__dyBiliMuted = true;
+      try {
+        if (typeof main._cancelTick === 'function') main._cancelTick();
+      } catch {}
+      const noop = () => {};
+      main._startTick = noop;
+      main._startTickV0 = noop;
+      main._startTickV1 = noop;
+      main.readData = noop;
+      main.readDataV1 = noop;
+      main.dataHandle = noop;
+    }
+
+    // 清理挂载前原生引擎可能已插入的隐形弹幕节点，使隐藏 .danmu 层彻底归零
+    if (Array.isArray(main.queue) && main.queue.length > 0) {
+      const oldQueue = main.queue.slice();
+      main.queue.length = 0;
+      for (const b of oldQueue) {
+        try {
+          if (b && typeof b.remove === 'function') b.remove(false);
+          else if (b && b.el && b.el.parentNode) b.el.parentNode.removeChild(b.el);
+        } catch {}
+      }
+    }
+    const channels = main.channel && main.channel.channels;
+    if (Array.isArray(channels)) {
+      for (const ch of channels) {
+        if (ch && ch.queue) {
+          if (Array.isArray(ch.queue.scroll)) ch.queue.scroll.length = 0;
+          if (Array.isArray(ch.queue.top)) ch.queue.top.length = 0;
+          if (Array.isArray(ch.queue.bottom)) ch.queue.bottom.length = 0;
+        }
+      }
+    }
+  }
+
   // 直接从抖音播放器内存里的 danmaku.main.data / queue 同步弹幕，作为 XHR 拦截的 100% 兜底
   function slurpFromPlayerDanmaku(xgEl, itemId) {
     if (!xgEl || !itemId) return;
@@ -538,9 +582,11 @@
         if (nextId && nextId !== this.itemId) {
           this.itemId = nextId;
           slurpFromPlayerDanmaku(xgEl, this.itemId);
+          muteNativeDanmakuRenderer(xgEl);
           this.rebuildAt(video.currentTime);
         } else if (this.itemId) {
           slurpFromPlayerDanmaku(xgEl, this.itemId);
+          muteNativeDanmakuRenderer(xgEl);
         }
         this.syncVisibility();
         return;
@@ -552,6 +598,7 @@
       this.xgEl = xgEl;
       this.itemId = getAwemeIdForVideo(video);
       slurpFromPlayerDanmaku(xgEl, this.itemId);
+      muteNativeDanmakuRenderer(xgEl);
 
       // 确保挂载容器具备定位上下文
       if (getComputedStyle(mountParent).position === 'static') {
