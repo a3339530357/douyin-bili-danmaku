@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.0
+// @version      0.5.1
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -629,10 +629,7 @@
       };
 
       const onPause = () => {
-        if (!this.stage) return;
-        // B 站同款：只切一个 class，靠 animation-play-state: paused 一键定格，0 重排！
-        this.stage.classList.add('is-paused');
-        this.stopTick();
+        this.pauseStage();
       };
 
       const onSeek = () => {
@@ -655,8 +652,12 @@
         this.rebuildAt(ct);
       };
 
+      let lastPlaybackRate = video.playbackRate || 1;
       const onRateChange = () => {
         if (!this.video) return;
+        const nextRate = this.video.playbackRate || 1;
+        if (Math.abs(nextRate - lastPlaybackRate) < 0.001) return;
+        lastPlaybackRate = nextRate;
         this.rebuildAt(this.video.currentTime);
       };
 
@@ -675,13 +676,22 @@
       video.addEventListener('ratechange', onRateChange);
       video.addEventListener('timeupdate', onTimeUpdate);
 
-      // 监听尺寸变化（全屏 / 缩放窗口时按当前时间重排）
+      // 监听尺寸变化（仅在宽高真实变动 >4px 时才重排，避免切标签/挂载初触发导致暂停后弹幕跳动）
       if (typeof ResizeObserver !== 'undefined') {
         let resizeDebounce = null;
+        let lastStageW = stage.clientWidth;
+        let lastStageH = stage.clientHeight;
         this.resizeObserver = new ResizeObserver(() => {
           clearTimeout(resizeDebounce);
           resizeDebounce = setTimeout(() => {
-            if (this.video) this.rebuildAt(this.video.currentTime);
+            if (!this.video || !this.stage) return;
+            const curW = this.stage.clientWidth;
+            const curH = this.stage.clientHeight;
+            if (curW < 100 || curH < 60) return;
+            if (Math.abs(curW - lastStageW) <= 4 && Math.abs(curH - lastStageH) <= 4) return;
+            lastStageW = curW;
+            lastStageH = curH;
+            this.rebuildAt(this.video.currentTime);
           }, 120);
         });
         this.resizeObserver.observe(stage);
@@ -742,6 +752,57 @@
         clearInterval(this.tickTimer);
         this.tickTimer = null;
       }
+    }
+
+    /**
+     * 零回弹定格弹幕：
+     * Chrome 暂停 CSS 动画时会把进度锁在旧的 BeginMainFrame 时间戳，若抖音暂停回调占住主线程 50~150ms，
+     * 期间 GPU 合成线程已继续往前推了十几到几十像素，提交 paused 后就会出现肉眼“往回退一小点”的回弹。
+     * 这里在加 is-paused 前记录每条运行中动画的 startTime，并在提交前同步对齐到真实时钟 performance.now()，彻底消除回弹。
+     */
+    pauseStage() {
+      if (!this.stage) return;
+      this.stopTick();
+      if (this.stage.classList.contains('is-paused')) return;
+
+      const running = [];
+      if (typeof this.stage.getAnimations === 'function') {
+        const anims = this.stage.getAnimations({ subtree: true });
+        for (const anim of anims) {
+          if (anim.playState !== 'running' || typeof anim.startTime !== 'number') continue;
+          const dur =
+            anim.effect && typeof anim.effect.getComputedTiming === 'function'
+              ? Number(anim.effect.getComputedTiming().duration)
+              : Infinity;
+          running.push({
+            anim,
+            startTime: anim.startTime,
+            rate: anim.playbackRate || 1,
+            dur: Number.isFinite(dur) && dur > 1 ? dur : Infinity,
+          });
+        }
+      }
+
+      this.stage.classList.add('is-paused');
+
+      const syncToWallClock = () => {
+        if (!this.stage || !this.stage.classList.contains('is-paused')) return;
+        const now = performance.now();
+        for (const entry of running) {
+          const { anim, startTime, rate, dur } = entry;
+          if (anim.playState !== 'paused' || typeof anim.currentTime !== 'number') continue;
+          const realCT = (now - startTime) * rate;
+          const advance = realCT - anim.currentTime;
+          if (advance > 4 && advance < 350) {
+            try {
+              anim.currentTime = Math.min(dur - 1, realCT);
+            } catch {}
+          }
+        }
+      };
+
+      syncToWallClock();
+      requestAnimationFrame(syncToWallClock);
     }
 
     syncVisibility() {
@@ -1330,6 +1391,8 @@
         if (v.paused) {
           v.play().catch(() => {});
         } else {
+          // 抢在抖音自身 pause 回调阻塞主线程前立刻定格弹幕舞台
+          if (engine.video === v) engine.pauseStage();
           v.pause();
         }
       },
