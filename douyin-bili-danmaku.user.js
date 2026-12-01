@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.1
+// @version      0.5.2
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -393,6 +393,36 @@
     return (video && video.closest('.xgplayer, .douyin-player')) || null;
   }
 
+  function findMountParent(video, playerEl) {
+    if (!video) return null;
+    // 1. 搜索页卡片的 .douyin-player 自身就是相对定位容器（原生 .danmu 也在其内部）
+    if (playerEl && playerEl.classList.contains('douyin-player')) {
+      return playerEl;
+    }
+    // 2. 仅当 playerEl.parentElement 本身就已经是定位容器（position !== 'static'）且有实际高度时才挂在其上；
+    //    绝不能给 /video/<id> 详情页里原本 position: static 的空包装 <div> 强加 position: relative，
+    //    否则会导致内部 position: absolute; height: 100% 的 .xgplayer 高度瞬间塌陷为 0（黑屏）！
+    if (playerEl && playerEl.parentElement) {
+      const parent = playerEl.parentElement;
+      if (getComputedStyle(parent).position !== 'static' && parent.getBoundingClientRect().height >= 100) {
+        return parent;
+      }
+    }
+    // 3. 其余场景（如 /video/<id> 详情页）：直接挂在已定位的 .xgplayer 自身（原生 .danmu 也在其内部）
+    if (playerEl && getComputedStyle(playerEl).position !== 'static') {
+      return playerEl;
+    }
+    // 4. 兜底向上找最近的已定位且有实际高度的祖先，绝不强行篡改抖音节点 position
+    let cur = (playerEl && playerEl.parentElement) || video.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (getComputedStyle(cur).position !== 'static' && cur.getBoundingClientRect().height >= 100) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return playerEl || video.parentElement;
+  }
+
   function findPlayerInstance(playerEl) {
     if (!playerEl) return null;
     // .douyin-player 的播放器实例挂在自身 fiber 上；.xgplayer 的挂在 parentElement 的 fiber 上
@@ -564,10 +594,7 @@
     attach(video) {
       if (!video) return;
       const xgEl = getPlayerEl(video);
-      const isDouyinPlayer = Boolean(xgEl && xgEl.classList.contains('douyin-player'));
-      const mountParent = isDouyinPlayer
-        ? xgEl
-        : (xgEl && xgEl.parentElement) || video.parentElement;
+      const mountParent = findMountParent(video, xgEl);
       if (!mountParent) return;
 
       // xgplayer 开启 reuse:true 时会复用同一个 <video> 搬进新容器，必须检查 stage 是否仍挂载在当前容器里！
@@ -599,11 +626,6 @@
       this.itemId = getAwemeIdForVideo(video);
       slurpFromPlayerDanmaku(xgEl, this.itemId);
       muteNativeDanmakuRenderer(xgEl);
-
-      // 确保挂载容器具备定位上下文
-      if (getComputedStyle(mountParent).position === 'static') {
-        mountParent.style.position = 'relative';
-      }
 
       const stage = document.createElement('div');
       stage.className = 'dy-bili-dm-stage';
