@@ -2,7 +2,7 @@
 // @name         抖音弹幕 B 站化（快进不清空 + 秒停秒播 + 显示点赞数）
 // @name:en      Douyin Bilibili-Style Danmaku
 // @namespace    https://github.com/a3339530357/douyin-bili-danmaku
-// @version      0.5.2
+// @version      0.5.3
 // @description  用 B 站同款 CSS animation 时间轴引擎接管抖音网页版弹幕：100% 复用抖音原版弹幕样式/表情/点赞图标、悬停单条暂停点赞与精确速度，快进/快退与暂停拖进度条瞬间定格在画面中间、暂停/播放零重排、内置空格秒停秒播
 // @description:en Replace Douyin Web's danmaku renderer with a Bilibili-style CSS animation timeline engine: instant mid-screen placement on seek, zero-reflow pause/play, native Douyin styling & like counts, and instant Spacebar play/pause
 // @author       BioBio
@@ -1328,7 +1328,8 @@
       if (isVideoOccluded(v, playerBox, rect)) continue;
 
       const inModal = Boolean(v.closest('.modal-video-container, [data-e2e="modal-video-container"]'));
-      const score = (inModal ? 1e9 : 0) + area + (v.paused ? 0 : 1);
+      const isFeedActive = Boolean(v.closest('[data-e2e="feed-active-video"]'));
+      const score = (inModal ? 1e9 : 0) + (isFeedActive ? 1e8 : 0) + area + (v.paused ? 0 : 1);
       if (score >= bestScore) {
         bestScore = score;
         best = v;
@@ -1339,14 +1340,18 @@
 
   function pauseOccludedBackgroundVideos(activeVideo) {
     if (!activeVideo) return;
-    const inModal = Boolean(activeVideo.closest('.modal-video-container, [data-e2e="modal-video-container"]'));
-    if (!inModal) return;
+    const activeModal = activeVideo.closest('.modal-video-container, [data-e2e="modal-video-container"]');
+    if (!activeModal) return;
 
     const videos = document.querySelectorAll('video');
     for (const other of videos) {
       if (other === activeVideo || other.paused) continue;
+      // 仅暂停弹窗外部（如底层搜索列表/精选瀑布流）被盖住的后台视频；
+      // 绝不暂停同一个弹窗滑动列表内的上/下一个视频，避免下滑切视频过渡期误杀新视频！
+      if (activeModal.contains(other)) continue;
       const box = getVideoVisibleBox(other);
-      if (!box || isVideoOccluded(other, box.playerBox, box.rect)) {
+      if (!box) continue;
+      if (isVideoOccluded(other, box.playerBox, box.rect)) {
         try {
           other.pause();
         } catch {}
